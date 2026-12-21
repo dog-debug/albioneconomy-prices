@@ -2,10 +2,13 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const zlib = require('zlib');
-const { execSync } = require('child_process');
+const { writeJsonAtomicSync } = require('./file-utils');
 
 const SERVER_URL = process.env.SERVER_URL;
 const SERVER_NAME = process.env.SERVER_NAME;
+const DATA_ROOT = process.env.ALBION_DATA_ROOT
+  ? path.resolve(process.env.ALBION_DATA_ROOT)
+  : path.join(__dirname, '..', 'albion prices');
 
 function parsePositiveInt(value, fallback) {
   const parsed = Number.parseInt(value, 10);
@@ -78,7 +81,7 @@ async function main() {
   const runTimestamp = new Date().toISOString();
   console.log(`[${SERVER_NAME}] Starting gold capture at ${runTimestamp}`);
 
-  const outDir = path.join(__dirname, '..', 'albion prices', 'daily', SERVER_NAME);
+  const outDir = path.join(DATA_ROOT, 'daily', SERVER_NAME);
   fs.mkdirSync(outDir, { recursive: true });
 
   let goldData;
@@ -105,34 +108,22 @@ async function main() {
   const goldPath = path.join(outDir, 'gold.json');
   let existing = [];
   if (fs.existsSync(goldPath)) {
-    try { existing = JSON.parse(fs.readFileSync(goldPath, 'utf8')); }
-    catch { existing = []; }
+    try {
+      existing = JSON.parse(fs.readFileSync(goldPath, 'utf8'));
+    } catch (error) {
+      throw new Error(`Cannot parse existing gold file ${goldPath}: ${error.message}`);
+    }
   }
-  if (!Array.isArray(existing)) existing = [];
+  if (!Array.isArray(existing)) {
+    throw new Error(`Existing gold file is not an array: ${goldPath}`);
+  }
 
   const existingTs = new Set(existing.map((e) => e.timestamp));
   const incoming = Array.isArray(goldData) ? goldData : [goldData];
   const newEntries = incoming.filter((e) => e && e.timestamp && !existingTs.has(e.timestamp));
   existing.push(...newEntries);
-  fs.writeFileSync(goldPath, JSON.stringify(existing, null, 2));
+  writeJsonAtomicSync(goldPath, existing, { pretty: true });
   console.log(`Added ${newEntries.length} new gold entries (${existing.length} total)`);
-
-  try {
-    execSync('git config user.name "github-actions"', { cwd: process.cwd() });
-    execSync('git config user.email "github-actions@github.com"', { cwd: process.cwd() });
-    execSync(`git add 'albion prices/daily/${SERVER_NAME}/gold.json'`, { cwd: process.cwd() });
-    try {
-      execSync(`git commit -m "[${SERVER_NAME}] gold: +${newEntries.length} entries @ ${runTimestamp}"`, { cwd: process.cwd() });
-      execSync('git push', { cwd: process.cwd() });
-      console.log('Pushed successfully');
-    } catch {
-      console.log('No changes to commit');
-    }
-  } catch (e) {
-    console.error('Git error:', e.message);
-  }
-
-  process.exit(0);
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });

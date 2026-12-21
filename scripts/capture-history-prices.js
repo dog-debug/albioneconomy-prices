@@ -2,10 +2,13 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const zlib = require('zlib');
-const { execSync } = require('child_process');
+const { writeJsonAtomicSync } = require('./file-utils');
 
 const SERVER_URL = process.env.SERVER_URL;
 const SERVER_NAME = process.env.SERVER_NAME;
+const DATA_ROOT = process.env.ALBION_DATA_ROOT
+  ? path.resolve(process.env.ALBION_DATA_ROOT)
+  : path.join(__dirname, '..', 'albion prices');
 
 function parsePositiveInt(value, fallback) {
   const parsed = Number.parseInt(value, 10);
@@ -126,8 +129,7 @@ async function fetchChunkWithFallback(itemIds, depth = 0) {
     return await fetchWithRetry(itemIds);
   } catch (error) {
     if (itemIds.length <= retrySettings.minSplitSize || depth >= retrySettings.maxSplitDepth) {
-      console.warn(`  ⚠️ Skipping unrecoverable item group (${itemIds.length} items) after ${depth} split(s): ${error.message}`);
-      return [];
+      throw error;
     }
 
     const halves = splitChunk(itemIds);
@@ -136,12 +138,25 @@ async function fetchChunkWithFallback(itemIds, depth = 0) {
     );
 
     const recovered = [];
+    const failures = [];
     for (const result of results) {
       if (result.status === 'fulfilled') {
         recovered.push(...(Array.isArray(result.value) ? result.value : []));
       } else {
-        console.warn(`  ⚠️ Failed to recover split chunk at depth ${depth}: ${result.reason?.message || result.reason}`);
+        failures.push(result.reason);
       }
+    }
+
+    if (failures.length > 0) {
+      const failure = new Error(
+        `${failures.length}/${halves.length} split chunk(s) failed at depth ${depth}: `
+        + failures.map((failure) => failure?.message || String(failure)).join('; '),
+      );
+      failure.recoveredRows = [
+        ...recovered,
+        ...failures.flatMap((failure) => failure.recoveredRows || []),
+      ];
+      throw failure;
     }
 
     return recovered;
@@ -185,8 +200,7 @@ async function main() {
   )];
   console.log(`Loaded ${itemIds.length} items`);
 
-  // TEMP: local test path — revert to 'albion prices', 'daily', SERVER_NAME for production
-  const outDir = path.join(__dirname, '..', 'data', SERVER_NAME);
+  const outDir = path.join(DATA_ROOT, 'daily', SERVER_NAME);
   fs.mkdirSync(outDir, { recursive: true });
 
   let writtenCount = 0;
@@ -205,14 +219,17 @@ async function main() {
     for (let j = 0; j < batchResults.length; j++) {
       const result = batchResults[j];
       const chunkNum = i + j + 1;
+      let rows;
       if (result.status === 'rejected') {
         console.error(`[${chunkNum}/${totalChunks}] Genuine error: ${result.reason.message}`);
         genuineErrors++;
-        continue;
+        rows = result.reason.recoveredRows || [];
+      } else {
+        rows = result.value || [];
       }
 
       const grouped = {};
-      for (const row of result.value || []) {
+      for (const row of rows) {
         if (!grouped[row.item_id]) grouped[row.item_id] = [];
         grouped[row.item_id].push(row);
       }
@@ -221,10 +238,15 @@ async function main() {
         const filePath = path.join(outDir, `${itemId}.json`);
         let existing = [];
         if (fs.existsSync(filePath)) {
-          try { existing = JSON.parse(fs.readFileSync(filePath, 'utf8')); }
-          catch { existing = []; }
+          try {
+            existing = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+          } catch (error) {
+            throw new Error(`Cannot parse existing history file ${filePath}: ${error.message}`);
+          }
         }
-        if (!Array.isArray(existing)) existing = [];
+        if (!Array.isArray(existing)) {
+          throw new Error(`Existing history file is not an array: ${filePath}`);
+        }
 
         const entryMap = new Map(existing.map((e) => [`${e.city}|${e.quality}`, e]));
         let addedPoints = 0;
@@ -247,7 +269,7 @@ async function main() {
         }
 
         if (addedPoints > 0) {
-          fs.writeFileSync(filePath, JSON.stringify(existing));
+          writeJsonAtomicSync(filePath, existing);
           writtenCount++;
           changeEntries.push({ itemId, newPoints: addedPoints });
         }
@@ -260,36 +282,24 @@ async function main() {
   const changeLogPath = path.join(outDir, 'CHANGELOG.json');
   let log = { lastUpdate: runTimestamp, runs: [] };
   if (fs.existsSync(changeLogPath)) {
-    try { log = JSON.parse(fs.readFileSync(changeLogPath, 'utf8')); }
-    catch { log = { lastUpdate: runTimestamp, runs: [] }; }
+    try {
+      log = JSON.parse(fs.readFileSync(changeLogPath, 'utf8'));
+    } catch (error) {
+      throw new Error(`Cannot parse history changelog ${changeLogPath}: ${error.message}`);
+    }
   }
   if (!Array.isArray(log.runs)) log.runs = [];
   log.lastUpdate = runTimestamp;
   log.runs.push({ timestamp: runTimestamp, itemsWritten: writtenCount, changes: changeEntries });
   if (log.runs.length > 200) log.runs = log.runs.slice(-200);
-  fs.writeFileSync(changeLogPath, JSON.stringify(log, null, 2));
-
-  try {
-    execSync('git config user.name "github-actions"', { cwd: process.cwd() });
-    execSync('git config user.email "github-actions@github.com"', { cwd: process.cwd() });
-    execSync(`git add 'albion prices/daily/${SERVER_NAME}/'`, { cwd: process.cwd() });
-    try {
-      execSync(`git commit -m "[${SERVER_NAME}] history: ${writtenCount} items @ ${runTimestamp}"`, { cwd: process.cwd() });
-      execSync('git push', { cwd: process.cwd() });
-      console.log('Pushed successfully');
-    } catch {
-      console.log('No changes to commit');
-    }
-  } catch (e) {
-    console.error('Git error:', e.message);
-  }
+  writeJsonAtomicSync(changeLogPath, log, { pretty: true });
 
   if (genuineErrors > 0) {
-    console.warn(`Done with best effort. Written ${writtenCount} items after skipping ${genuineErrors} unrecoverable chunks.`);
+    console.error(`Capture incomplete. Written ${writtenCount} items, but ${genuineErrors} chunk(s) failed.`);
+    process.exitCode = 1;
   } else {
     console.log(`Done. Written ${writtenCount} items — ${((Date.now() - startTime) / 1000).toFixed(1)}s`);
   }
-  process.exit(0);
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
