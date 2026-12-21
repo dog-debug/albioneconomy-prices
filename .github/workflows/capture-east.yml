@@ -1,0 +1,55 @@
+name: Capture East
+
+on:
+  schedule:
+    - cron: '3,23,43 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: albion-capture-east-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            .gitignore
+            scripts
+            lib/albion_data
+            albion prices/daily
+            albion prices/archive
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Capture East data
+        id: capture
+        continue-on-error: true
+        env:
+          CONCURRENCY: '3'
+          MAX_RETRIES: '4'
+        run: node scripts/capture-servers.js east
+
+      - name: Publish East data
+        if: ${{ always() }}
+        env:
+          COMMIT_KIND: capture
+        run: node scripts/commit-and-push.js east
+
+      - name: Report incomplete capture
+        if: ${{ always() && steps.capture.outcome == 'failure' }}
+        run: |
+          echo "Capture completed with one or more failed operations; any successful data was published."
+          exit 1
