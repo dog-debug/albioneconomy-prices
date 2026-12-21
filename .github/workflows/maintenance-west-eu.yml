@@ -1,0 +1,43 @@
+name: Rotate West and Europe Daily Data
+
+on:
+  schedule:
+    # Albion Americas and Europe maintenance starts at 10:00 UTC.
+    - cron: '0 10 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: albion-capture-west-eu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  maintenance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            .gitignore
+            scripts
+            albion prices/daily
+            albion prices/archive
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Rotate and prune West and Europe data
+        run: node scripts/maintenance.js west eu
+
+      - name: Publish West and Europe rotation
+        env:
+          COMMIT_KIND: maintenance
+        run: node scripts/commit-and-push.js west eu
