@@ -15,6 +15,13 @@ function parsePositiveInt(value, fallback) {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+const captureDeadlineMs = Date.now()
+  + parsePositiveInt(process.env.CAPTURE_TIME_BUDGET_SECONDS, 900) * 1000;
+
+function remainingCaptureTimeMs() {
+  return captureDeadlineMs - Date.now();
+}
+
 function isRetryableError(error) {
   if (!error) return false;
   const message = String(error.message || error).toLowerCase();
@@ -47,6 +54,11 @@ if (!SERVER_URL || !SERVER_NAME) {
 
 function fetchHistory(itemIds) {
   return new Promise((resolve, reject) => {
+    const remainingMs = remainingCaptureTimeMs();
+    if (remainingMs <= 0) {
+      return reject(new Error('Capture time budget exhausted'));
+    }
+
     const url = `${SERVER_URL}/api/v2/stats/history/${itemIds.join(',')}.json?time_scale=1`;
     const req = https.get(url, { headers: { 'Accept-Encoding': 'gzip' } }, (res) => {
       const rawChunks = [];
@@ -72,7 +84,7 @@ function fetchHistory(itemIds) {
       });
       res.on('error', reject);
     });
-    req.setTimeout(15000, () => req.destroy(new Error('Request timeout')));
+    req.setTimeout(Math.min(30000, remainingMs), () => req.destroy(new Error('Request timeout')));
     req.on('error', reject);
   });
 }
@@ -96,6 +108,10 @@ async function fetchWithRetry(itemIds, maxRetriesOverride) {
   let lastError;
 
   while (attempt <= maxRetries) {
+    if (remainingCaptureTimeMs() <= 0) {
+      throw new Error('Capture time budget exhausted');
+    }
+
     try {
       return await fetchHistory(itemIds);
     } catch (e) {
@@ -133,17 +149,15 @@ async function fetchChunkWithFallback(itemIds, depth = 0) {
     }
 
     const halves = splitChunk(itemIds);
-    const results = await Promise.allSettled(
-      halves.map((half) => fetchChunkWithFallback(half, depth + 1)),
-    );
-
     const recovered = [];
     const failures = [];
-    for (const result of results) {
-      if (result.status === 'fulfilled') {
-        recovered.push(...(Array.isArray(result.value) ? result.value : []));
-      } else {
-        failures.push(result.reason);
+    for (const half of halves) {
+      try {
+        const rows = await fetchChunkWithFallback(half, depth + 1);
+        recovered.push(...(Array.isArray(rows) ? rows : []));
+      } catch (failure) {
+        recovered.push(...(failure.recoveredRows || []));
+        failures.push(failure);
       }
     }
 
@@ -152,10 +166,7 @@ async function fetchChunkWithFallback(itemIds, depth = 0) {
         `${failures.length}/${halves.length} split chunk(s) failed at depth ${depth}: `
         + failures.map((failure) => failure?.message || String(failure)).join('; '),
       );
-      failure.recoveredRows = [
-        ...recovered,
-        ...failures.flatMap((failure) => failure.recoveredRows || []),
-      ];
+      failure.recoveredRows = recovered;
       throw failure;
     }
 
@@ -213,6 +224,12 @@ async function main() {
   const concurrency = parsePositiveInt(process.env.CONCURRENCY, 5);
 
   for (let i = 0; i < chunks.length; i += concurrency) {
+    if (remainingCaptureTimeMs() <= 0) {
+      genuineErrors += chunks.length - i;
+      console.error(`Capture time budget exhausted with ${chunks.length - i} chunk(s) remaining`);
+      break;
+    }
+
     const batch = chunks.slice(i, i + concurrency);
     const batchResults = await Promise.allSettled(batch.map((chunk) => fetchChunkWithFallback(chunk)));
 

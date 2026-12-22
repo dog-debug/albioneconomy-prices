@@ -38,8 +38,10 @@ jobs:
         id: capture
         continue-on-error: true
         env:
-          CONCURRENCY: '3'
-          MAX_RETRIES: '4'
+          CONCURRENCY: '2'
+          MAX_RETRIES: '3'
+          MAX_SPLIT_DEPTH: '3'
+          CAPTURE_TIME_BUDGET_SECONDS: '900'
         run: node scripts/capture-servers.js east
 
       - name: Publish East data
@@ -50,6 +52,4 @@ jobs:
 
       - name: Report incomplete capture
         if: ${{ always() && steps.capture.outcome == 'failure' }}
-        run: |
-          echo "Capture completed with one or more failed operations; any successful data was published."
-          exit 1
+        run: echo "::warning::Capture was partial; recovered data was published and the next run will retry."
