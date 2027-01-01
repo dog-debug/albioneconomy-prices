@@ -9,10 +9,16 @@ const SERVER_NAME = process.env.SERVER_NAME;
 const DATA_ROOT = process.env.ALBION_DATA_ROOT
   ? path.resolve(process.env.ALBION_DATA_ROOT)
   : path.join(__dirname, '..', 'albion prices');
+const captureDeadlineMs = Date.now()
+  + parsePositiveInt(process.env.CAPTURE_TIME_BUDGET_SECONDS, 900) * 1000;
 
 function parsePositiveInt(value, fallback) {
   const parsed = Number.parseInt(value, 10);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function remainingCaptureTimeMs() {
+  return captureDeadlineMs - Date.now();
 }
 
 function isRetryableError(error) {
@@ -22,6 +28,7 @@ function isRetryableError(error) {
   const httpStatus = Number(error.httpStatus);
 
   return Boolean(error.throttled)
+    || httpStatus === 408
     || (Number.isInteger(httpStatus) && httpStatus >= 500)
     || message.includes('throttl')
     || message.includes('timeout')
@@ -35,8 +42,12 @@ function isRetryableError(error) {
     || message.includes('unexpected eof')
     || code === 'econnreset'
     || code === 'econnaborted'
+    || code === 'econnrefused'
     || code === 'enotfound'
     || code === 'eai_again'
+    || code === 'enetunreach'
+    || code === 'ehostunreach'
+    || code === 'etimedout'
     || code === 'timedout';
 }
 
@@ -47,33 +58,70 @@ if (!SERVER_URL || !SERVER_NAME) {
 
 function fetchGold() {
   return new Promise((resolve, reject) => {
+    const remainingMs = remainingCaptureTimeMs();
+    if (remainingMs <= 0) {
+      return reject(new Error('Capture time budget exhausted'));
+    }
+
     const url = `${SERVER_URL}/api/v2/stats/gold.json?count=1000`;
+    let deadlineTimer;
+    const fail = (error) => {
+      clearTimeout(deadlineTimer);
+      reject(error);
+    };
+    const succeed = (entries) => {
+      clearTimeout(deadlineTimer);
+      resolve(entries);
+    };
     const req = https.get(url, { headers: { 'Accept-Encoding': 'gzip' } }, (res) => {
       const rawChunks = [];
       res.on('data', (c) => rawChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
       res.on('end', () => {
         const buf = Buffer.concat(rawChunks);
         const decode = (b) => {
+          if (remainingCaptureTimeMs() <= 0) {
+            return fail(new Error('Capture time budget exhausted'));
+          }
           const text = b.toString('utf8');
-          if (res.statusCode === 429 || res.statusCode >= 500 || text.startsWith('Throttled')) {
+          if (res.statusCode < 200 || res.statusCode >= 300 || text.startsWith('Throttled')) {
             const err = new Error(`HTTP ${res.statusCode} response`);
             err.httpStatus = res.statusCode;
             err.throttled = res.statusCode === 429 || text.startsWith('Throttled');
-            return reject(err);
+            return fail(err);
           }
-          try { resolve(JSON.parse(text)); }
-          catch (e) { reject(new Error(`Parse error: ${e.message}`)); }
+          try {
+            const entries = JSON.parse(text);
+            if (!Array.isArray(entries) || entries.length === 0) {
+              throw new Error('gold response is not a non-empty array');
+            }
+            if (entries.some((entry) => !entry
+              || typeof entry !== 'object'
+              || typeof entry.timestamp !== 'string'
+              || !Number.isFinite(entry.price))) {
+              throw new Error('gold response contains an invalid entry');
+            }
+            if (remainingCaptureTimeMs() <= 0) {
+              return fail(new Error('Capture time budget exhausted'));
+            }
+            succeed(entries);
+          } catch (e) {
+            fail(new Error(`Parse error: ${e.message}`));
+          }
         };
         if (res.headers['content-encoding'] === 'gzip') {
-          zlib.gunzip(buf, (err, d) => err ? reject(err) : decode(d));
+          zlib.gunzip(buf, (err, d) => err ? fail(err) : decode(d));
         } else {
           decode(buf);
         }
       });
-      res.on('error', reject);
+      res.on('error', fail);
     });
-    req.setTimeout(10000, () => req.destroy(new Error('Request timeout')));
-    req.on('error', reject);
+    req.setTimeout(Math.min(10000, remainingMs), () => req.destroy(new Error('Request timeout')));
+    deadlineTimer = setTimeout(
+      () => req.destroy(new Error('Capture time budget exhausted')),
+      Math.max(1, remainingMs),
+    );
+    req.on('error', fail);
   });
 }
 
@@ -89,6 +137,11 @@ async function main() {
   let goldAttempt = 0;
 
   while (goldAttempt <= maxRetries) {
+    if (remainingCaptureTimeMs() <= 0) {
+      console.error('Failed to fetch gold: capture time budget exhausted');
+      process.exit(1);
+    }
+
     try {
       goldData = await fetchGold();
       break;
@@ -100,6 +153,10 @@ async function main() {
 
       goldAttempt++;
       const backoffMs = Math.min(6000 * goldAttempt, 30000);
+      if (remainingCaptureTimeMs() <= backoffMs) {
+        console.error('Failed to fetch gold: capture time budget exhausted before the next retry');
+        process.exit(1);
+      }
       console.warn(`Retryable fetch failure (attempt ${goldAttempt}/${maxRetries}) — retrying in ${backoffMs}ms...`);
       await new Promise((r) => setTimeout(r, backoffMs));
     }
@@ -120,7 +177,13 @@ async function main() {
 
   const existingTs = new Set(existing.map((e) => e.timestamp));
   const incoming = Array.isArray(goldData) ? goldData : [goldData];
-  const newEntries = incoming.filter((e) => e && e.timestamp && !existingTs.has(e.timestamp));
+  const newEntries = [];
+  for (const entry of incoming) {
+    if (entry && entry.timestamp && !existingTs.has(entry.timestamp)) {
+      newEntries.push(entry);
+      existingTs.add(entry.timestamp);
+    }
+  }
   existing.push(...newEntries);
   writeJsonAtomicSync(goldPath, existing, { pretty: true });
   console.log(`Added ${newEntries.length} new gold entries (${existing.length} total)`);

@@ -25,8 +25,8 @@ jobs:
           sparse-checkout: |
             .gitignore
             scripts
-            albion prices/daily
-            albion prices/archive
+            albion prices/daily/east
+            albion prices/archive/east
           sparse-checkout-cone-mode: false
 
       - name: Set up Node.js

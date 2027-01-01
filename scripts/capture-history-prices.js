@@ -29,6 +29,7 @@ function isRetryableError(error) {
   const httpStatus = Number(error.httpStatus);
 
   return Boolean(error.throttled)
+    || httpStatus === 408
     || (Number.isInteger(httpStatus) && httpStatus >= 500)
     || message.includes('throttl')
     || message.includes('timeout')
@@ -42,8 +43,12 @@ function isRetryableError(error) {
     || message.includes('unexpected eof')
     || code === 'econnreset'
     || code === 'econnaborted'
+    || code === 'econnrefused'
     || code === 'enotfound'
     || code === 'eai_again'
+    || code === 'enetunreach'
+    || code === 'ehostunreach'
+    || code === 'etimedout'
     || code === 'timedout';
 }
 
@@ -60,32 +65,74 @@ function fetchHistory(itemIds) {
     }
 
     const url = `${SERVER_URL}/api/v2/stats/history/${itemIds.join(',')}.json?time_scale=1`;
+    let deadlineTimer;
+    const fail = (error) => {
+      clearTimeout(deadlineTimer);
+      reject(error);
+    };
+    const succeed = (rows) => {
+      clearTimeout(deadlineTimer);
+      resolve(rows);
+    };
     const req = https.get(url, { headers: { 'Accept-Encoding': 'gzip' } }, (res) => {
       const rawChunks = [];
       res.on('data', (c) => rawChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
       res.on('end', () => {
         const buf = Buffer.concat(rawChunks);
         const decode = (b) => {
+          if (remainingCaptureTimeMs() <= 0) {
+            return fail(new Error('Capture time budget exhausted'));
+          }
           const text = b.toString('utf8');
-          if (res.statusCode === 429 || res.statusCode >= 500 || text.startsWith('Throttled')) {
+          if (res.statusCode < 200 || res.statusCode >= 300 || text.startsWith('Throttled')) {
             const err = new Error(`HTTP ${res.statusCode} response`);
             err.httpStatus = res.statusCode;
             err.throttled = res.statusCode === 429 || text.startsWith('Throttled');
-            return reject(err);
+            return fail(err);
           }
-          try { resolve(JSON.parse(text)); }
-          catch (e) { reject(new Error(`Parse error: ${e.message}`)); }
+          try {
+            const rows = JSON.parse(text);
+            if (!Array.isArray(rows)) {
+              throw new Error('history response is not an array');
+            }
+            const requestedItems = new Set(itemIds);
+            for (const row of rows) {
+              if (!row
+                || typeof row !== 'object'
+                || !requestedItems.has(row.item_id)
+                || typeof (row.location || row.city) !== 'string'
+                || !Number.isInteger(row.quality)
+                || !Array.isArray(row.data)
+                || row.data.some((point) => !point
+                  || typeof point !== 'object'
+                  || typeof point.timestamp !== 'string'
+                  || !Number.isFinite(point.avg_price)
+                  || !Number.isFinite(point.item_count))) {
+                throw new Error('history response contains an invalid item row');
+              }
+            }
+            if (remainingCaptureTimeMs() <= 0) {
+              return fail(new Error('Capture time budget exhausted'));
+            }
+            succeed(rows);
+          } catch (e) {
+            fail(new Error(`Parse error: ${e.message}`));
+          }
         };
         if (res.headers['content-encoding'] === 'gzip') {
-          zlib.gunzip(buf, (err, d) => err ? reject(err) : decode(d));
+          zlib.gunzip(buf, (err, d) => err ? fail(err) : decode(d));
         } else {
           decode(buf);
         }
       });
-      res.on('error', reject);
+      res.on('error', fail);
     });
     req.setTimeout(Math.min(30000, remainingMs), () => req.destroy(new Error('Request timeout')));
-    req.on('error', reject);
+    deadlineTimer = setTimeout(
+      () => req.destroy(new Error('Capture time budget exhausted')),
+      Math.max(1, remainingMs),
+    );
+    req.on('error', fail);
   });
 }
 
@@ -122,6 +169,10 @@ async function fetchWithRetry(itemIds, maxRetriesOverride) {
 
       attempt++;
       const backoffMs = Math.min(retrySettings.baseDelayMs * (2 ** (attempt - 1)), retrySettings.maxDelayMs);
+      const remainingMs = remainingCaptureTimeMs();
+      if (remainingMs <= backoffMs) {
+        throw new Error('Capture time budget exhausted before the next retry');
+      }
       console.warn(`  ⏳ Retryable request failure (attempt ${attempt}/${maxRetries}) — retrying in ${backoffMs}ms...`);
       await delay(backoffMs);
     }
@@ -144,7 +195,9 @@ async function fetchChunkWithFallback(itemIds, depth = 0) {
   try {
     return await fetchWithRetry(itemIds);
   } catch (error) {
-    if (itemIds.length <= retrySettings.minSplitSize || depth >= retrySettings.maxSplitDepth) {
+    if (!isRetryableError(error)
+      || itemIds.length <= retrySettings.minSplitSize
+      || depth >= retrySettings.maxSplitDepth) {
       throw error;
     }
 
@@ -206,9 +259,16 @@ async function main() {
     process.exit(1);
   }
 
+  const catalog = JSON.parse(fs.readFileSync(itemsPath, 'utf8'));
+  if (!Array.isArray(catalog)) {
+    throw new Error('items.json must contain an array');
+  }
   const itemIds = [...new Set(
-    JSON.parse(fs.readFileSync(itemsPath, 'utf8')).map((i) => i.UniqueName).filter(Boolean),
+    catalog.map((item) => item && item.UniqueName).filter(Boolean),
   )];
+  if (itemIds.length === 0) {
+    throw new Error('items.json does not contain any item identifiers');
+  }
   console.log(`Loaded ${itemIds.length} items`);
 
   const outDir = path.join(DATA_ROOT, 'daily', SERVER_NAME);
@@ -247,7 +307,9 @@ async function main() {
 
       const grouped = {};
       for (const row of rows) {
-        if (!grouped[row.item_id]) grouped[row.item_id] = [];
+        if (!grouped[row.item_id]) {
+          grouped[row.item_id] = [];
+        }
         grouped[row.item_id].push(row);
       }
 
@@ -265,13 +327,22 @@ async function main() {
           throw new Error(`Existing history file is not an array: ${filePath}`);
         }
 
-        const entryMap = new Map(existing.map((e) => [`${e.city}|${e.quality}`, e]));
+        const entryMap = new Map(existing.map((entry) => [
+          `${entry.location || entry.city || ''}|${entry.quality}`,
+          entry,
+        ]));
         let addedPoints = 0;
         for (const row of itemRows) {
-          const key = `${row.city}|${row.quality}`;
+          const location = row.location || row.city;
+          const key = `${location}|${row.quality}`;
           let cityEntry = entryMap.get(key);
           if (!cityEntry) {
-            cityEntry = { city: row.city, quality: row.quality, data: [] };
+            cityEntry = {
+              city: location,
+              location,
+              quality: row.quality,
+              data: [],
+            };
             existing.push(cityEntry);
             entryMap.set(key, cityEntry);
           }

@@ -25,8 +25,8 @@ jobs:
             .gitignore
             scripts
             lib/albion_data
-            albion prices/daily
-            albion prices/archive
+            albion prices/daily/west
+            albion prices/daily/eu
           sparse-checkout-cone-mode: false
 
       - name: Set up Node.js
@@ -45,11 +45,18 @@ jobs:
         run: node scripts/capture-servers.js west eu
 
       - name: Publish West and Europe data
-        if: ${{ always() }}
+        id: publish
+        if: ${{ always() && steps.capture.outcome != 'skipped' && steps.capture.outcome != 'cancelled' }}
         env:
           COMMIT_KIND: capture
         run: node scripts/commit-and-push.js west eu
 
       - name: Report incomplete capture
         if: ${{ always() && steps.capture.outcome == 'failure' }}
-        run: echo "::warning::Capture was partial; recovered data was published and the next run will retry."
+        run: |
+          if [ "${{ steps.publish.outcome }}" = "success" ]; then
+            echo "::error::Capture was incomplete; recovered-data publication completed and the next run will retry."
+          else
+            echo "::error::Capture was incomplete and recovered-data publication did not complete."
+          fi
+          exit 1

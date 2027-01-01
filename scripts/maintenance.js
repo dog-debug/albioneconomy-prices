@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 const fs = require('fs');
 const path = require('path');
+const { writeJsonAtomicSync } = require('./file-utils');
 
 const VALID_SERVERS = new Set(['west', 'eu', 'east']);
 const DATE_DIRECTORY = /^\d{4}-\d{2}-\d{2}$/;
@@ -26,6 +27,123 @@ function requireTimestamp(timestamp) {
   return date;
 }
 
+function mergeHistoryArrays(existing, incoming) {
+  const merged = existing.map((entry) => ({
+    ...entry,
+    data: Array.isArray(entry.data) ? [...entry.data] : entry.data,
+  }));
+  const byCityQuality = new Map(
+    merged.map((entry) => [
+      `${entry.location || entry.city || ''}|${entry.quality}`,
+      entry,
+    ]),
+  );
+
+  for (const entry of incoming) {
+    if (!entry || typeof entry !== 'object' || !Array.isArray(entry.data)) {
+      throw new Error('Unsupported history entry format during archive merge');
+    }
+    const key = `${entry.location || entry.city || ''}|${entry.quality}`;
+    let target = byCityQuality.get(key);
+    if (!target) {
+      target = { ...entry, data: [] };
+      merged.push(target);
+      byCityQuality.set(key, target);
+    }
+    const timestamps = new Set(target.data.map((point) => point.timestamp));
+    for (const point of entry.data) {
+      if (!timestamps.has(point.timestamp)) {
+        target.data.push(point);
+        timestamps.add(point.timestamp);
+      }
+    }
+  }
+
+  return merged;
+}
+
+function mergeUniqueTimestampArrays(existing, incoming) {
+  const merged = [...existing];
+  const timestamps = new Set(existing.map((entry) => entry.timestamp));
+  for (const entry of incoming) {
+    if (!entry || typeof entry !== 'object' || !entry.timestamp) {
+      throw new Error('Unsupported timestamped entry format during archive merge');
+    }
+    if (!timestamps.has(entry.timestamp)) {
+      merged.push(entry);
+      timestamps.add(entry.timestamp);
+    }
+  }
+  return merged;
+}
+
+function mergeJsonDocuments(existing, incoming) {
+  if (Array.isArray(existing) && Array.isArray(incoming)) {
+    const historyShapes = [...existing, ...incoming]
+      .every((entry) => entry
+        && typeof entry === 'object'
+        && Array.isArray(entry.data)
+        && entry.quality !== undefined);
+    return historyShapes
+      ? mergeHistoryArrays(existing, incoming)
+      : mergeUniqueTimestampArrays(existing, incoming);
+  }
+
+  if (existing
+    && incoming
+    && typeof existing === 'object'
+    && typeof incoming === 'object'
+    && Array.isArray(existing.runs)
+    && Array.isArray(incoming.runs)) {
+    const runs = mergeUniqueTimestampArrays(existing.runs, incoming.runs);
+    return {
+      ...existing,
+      lastUpdate: [existing.lastUpdate, incoming.lastUpdate]
+        .filter(Boolean)
+        .sort()
+        .at(-1),
+      runs: runs.slice(-200),
+    };
+  }
+
+  throw new Error('Cannot merge incompatible archive JSON documents');
+}
+
+function mergeServerDirectories(source, destination) {
+  const operations = [];
+  for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
+    const sourcePath = path.join(source, entry.name);
+    const destinationPath = path.join(destination, entry.name);
+
+    if (!fs.existsSync(destinationPath)) {
+      operations.push({ type: 'rename', sourcePath, destinationPath });
+      continue;
+    }
+    if (!entry.isFile() || !entry.name.endsWith('.json')) {
+      throw new Error(`Cannot merge existing archive entry: ${destinationPath}`);
+    }
+
+    const existing = JSON.parse(fs.readFileSync(destinationPath, 'utf8'));
+    const incoming = JSON.parse(fs.readFileSync(sourcePath, 'utf8'));
+    operations.push({
+      type: 'write',
+      sourcePath,
+      destinationPath,
+      value: mergeJsonDocuments(existing, incoming),
+    });
+  }
+
+  for (const operation of operations) {
+    if (operation.type === 'rename') {
+      fs.renameSync(operation.sourcePath, operation.destinationPath);
+    } else {
+      writeJsonAtomicSync(operation.destinationPath, operation.value, { pretty: true });
+      fs.unlinkSync(operation.sourcePath);
+    }
+  }
+  fs.rmSync(source, { recursive: true });
+}
+
 function rotateServer(dataRoot, server, date) {
   const dailyRoot = path.join(dataRoot, 'daily');
   const source = path.join(dailyRoot, server);
@@ -44,13 +162,18 @@ function rotateServer(dataRoot, server, date) {
     return { server, status: 'empty', destination };
   }
 
+  fs.mkdirSync(archiveRoot, { recursive: true });
   if (fs.existsSync(destination)) {
-    throw new Error(
-      `Refusing to overwrite existing archive for ${server} at ${dateName}`,
-    );
+    mergeServerDirectories(source, destination);
+    fs.mkdirSync(source, { recursive: true });
+    return {
+      server,
+      status: 'merged',
+      entries: sourceEntries.length,
+      destination,
+    };
   }
 
-  fs.mkdirSync(archiveRoot, { recursive: true });
   fs.renameSync(source, destination);
   fs.mkdirSync(source, { recursive: true });
   return { server, status: 'rotated', entries: sourceEntries.length, destination };
@@ -127,6 +250,10 @@ if (require.main === module) {
         console.log(
           `[${rotation.server}] Moved ${rotation.entries} item(s) to ${rotation.destination}`,
         );
+      } else if (rotation.status === 'merged') {
+        console.log(
+          `[${rotation.server}] Merged ${rotation.entries} item(s) into ${rotation.destination}`,
+        );
       } else {
         console.log(`[${rotation.server}] No daily data to rotate`);
       }
@@ -144,6 +271,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  mergeJsonDocuments,
   performMaintenance,
   previousMonthRetention,
   pruneServer,

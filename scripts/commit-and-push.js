@@ -18,6 +18,12 @@ function runGit(args, options = {}) {
   return result;
 }
 
+function requireGitSuccess(result, operation) {
+  if (result.status !== 0) {
+    throw new Error(`${operation} failed with exit code ${result.status}`);
+  }
+}
+
 function sleep(milliseconds) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
 }
@@ -54,8 +60,14 @@ async function main() {
   const kind = process.env.COMMIT_KIND || 'data';
   const timestamp = new Date().toISOString();
 
-  runGit(['config', 'user.name', 'github-actions']);
-  runGit(['config', 'user.email', 'github-actions@github.com']);
+  requireGitSuccess(
+    runGit(['config', 'user.name', 'github-actions'], { capture: true }),
+    'Setting Git user name',
+  );
+  requireGitSuccess(
+    runGit(['config', 'user.email', 'github-actions@github.com'], { capture: true }),
+    'Setting Git user email',
+  );
 
   const paths = servers.flatMap((server) => [
     `albion prices/daily/${server}`,
@@ -108,11 +120,11 @@ async function main() {
       if (rebase.status !== 0) {
         process.stderr.write(rebase.stderr);
         const rebaseOutput = `${rebase.stdout}\n${rebase.stderr}`;
+        runGit(['rebase', '--abort'], { capture: true });
         if (/conflict|could not apply/i.test(rebaseOutput)) {
-          runGit(['rebase', '--abort'], { capture: true });
           throw new Error('Remote data changed in the same path and could not be rebased');
         }
-        console.warn(`Rebase attempt ${attempt} failed transiently; retrying`);
+        throw new Error(`Unable to reconcile with origin/${branch}; no stale push was attempted`);
       } else {
         process.stdout.write(rebase.stdout);
       }

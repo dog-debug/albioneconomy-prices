@@ -122,6 +122,54 @@ test('rotation is harmless when a server has no new daily data', (t) => {
   }));
 });
 
+test('repeated rotation merges new data into an existing date archive', (t) => {
+  const root = temporaryRoot(t);
+  write(root, 'daily/east/item.json', JSON.stringify([
+    {
+      location: 'Bridgewatch',
+      quality: 1,
+      data: [{ timestamp: '2026-06-15T12:00:00', item_count: 2 }],
+    },
+  ]));
+  write(root, 'archive/east/2026-06-15/item.json', JSON.stringify([
+    {
+      location: 'Brecilien',
+      quality: 1,
+      data: [{ timestamp: '2026-06-15T11:00:00', item_count: 1 }],
+    },
+  ]));
+  write(root, 'daily/east/gold.json', JSON.stringify([
+    { timestamp: '2026-06-15T12:00:00', price: 21 },
+  ]));
+  write(root, 'archive/east/2026-06-15/gold.json', JSON.stringify([
+    { timestamp: '2026-06-15T11:00:00', price: 20 },
+  ]));
+
+  const result = performMaintenance({
+    dataRoot: root,
+    servers: ['east'],
+    timestamp: '2026-06-15T23:00:00Z',
+  });
+
+  assert.equal(result.rotations[0].status, 'merged');
+  assert.equal(entries(root, 'daily/east').length, 0);
+  const mergedHistory = JSON.parse(fs.readFileSync(
+    path.join(root, 'archive/east/2026-06-15/item.json'),
+    'utf8',
+  ));
+  assert.deepEqual(
+    mergedHistory.map((entry) => entry.location).sort(),
+    ['Brecilien', 'Bridgewatch'],
+  );
+  assert.equal(
+    JSON.parse(fs.readFileSync(
+      path.join(root, 'archive/east/2026-06-15/gold.json'),
+      'utf8',
+    )).length,
+    2,
+  );
+});
+
 test('unknown servers are rejected before any filesystem change', (t) => {
   const root = temporaryRoot(t);
   assert.throws(
